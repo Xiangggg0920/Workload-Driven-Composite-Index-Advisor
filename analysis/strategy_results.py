@@ -1,7 +1,7 @@
 """Summarize immutable 3C artifacts and render Proposal Exp 1--3 figures.
 
-No database connection or index DDL. Round is the replication unit; the five
-measurements inside a cell are averaged before comparing matched baselines.
+No database connection or index DDL. Round is the replication unit; query
+measurements within each cell are averaged before comparing matched baselines.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import statistics
 
+from strategy_benchmark.artifacts import cell_filename
 from strategy_benchmark.plan import seal
 
 
@@ -70,7 +71,7 @@ def collect(directory):
             issues.append(cid + ": missing cell summary")
             cells.append({**base, "status": "missing", "actual_mib": None})
             continue
-        path = directory / (cid + ".json")
+        path = directory / cell_filename(plan, cell)
         inputs[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
         raw = json.loads(path.read_text(encoding="utf-8"))
         row = {**base, "status": result["status"],
@@ -172,7 +173,7 @@ def aggregate(cells):
     return result
 
 
-def plot(output, groups, cells, queries, *, measurement):
+def plot(output, groups, cells, queries, *, measurement, filenames=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -192,6 +193,7 @@ def plot(output, groups, cells, queries, *, measurement):
                    "Whiskers = min-max of matched round speedups, not confidence intervals.")
 
     def save(fig, name):
+        name = (filenames or {}).get(name, name)
         fig.savefig(output / (name + ".png"), dpi=180, bbox_inches="tight")
         fig.savefig(output / (name + ".svg"), bbox_inches="tight")
         fig.savefig(output / (name + ".pdf"), bbox_inches="tight")
@@ -333,6 +335,19 @@ def main(argv=None):
     values = collect(args.run_dir)
     plan, summary, cells, queries, attempts, capacities, failures, issues, inputs = values
     groups = aggregate(cells)
+    filenames = {
+        "cells.csv": "cell-results.csv",
+        "queries.csv": "query-results.csv",
+        "attempts.csv": "measurement-attempts.csv",
+        "aggregates.csv": "strategy-comparison.csv",
+        "index_capacities.csv": "index-capacities.csv",
+        "infeasible.csv": "budget-exceeded.csv",
+        "analysis.json": "experiment-summary.json",
+        "exp1_performance": "exp1-workload-speedup",
+        "exp1_per_query": "exp1-query-speedup",
+        "exp2_buffers": "exp2-buffer-activity",
+        "exp3_storage_tradeoff": "exp3-storage-vs-time-saved",
+    } if plan.get("artifact_naming") == "descriptive-v1" else {}
     args.output_dir.mkdir(parents=True, exist_ok=False)
     interrupted, interrupted_cells = [], []
     for run_dir in args.interrupted_run_dir:
@@ -356,26 +371,30 @@ def main(argv=None):
         write_csv(args.output_dir / "interrupted_cells.csv", interrupted_cells)
     for name, data in (("cells", cells), ("queries", queries), ("attempts", attempts),
                        ("index_capacities", capacities), ("aggregates", groups), ("infeasible", failures)):
-        write_csv(args.output_dir / (name + ".csv"), data)
+        name += ".csv"
+        write_csv(args.output_dir / filenames.get(name, name), data)
+    repeats = plan["measurement"]["repeats"]
+    repeat_label = "five" if repeats == 5 else str(repeats)
     report = {"plan_sha256": plan["plan_sha256"], "run_status": summary["status"],
         "expected_cells": len(plan["schedule"]), "successful_cells": sum(c["status"] == "ok" for c in cells),
         "infeasible_cells": len(failures), "successful_measurements": sum(a["status"] == "ok" and a["phase"] == "measurement" for a in attempts),
         "successful_warmups": sum(a["status"] == "ok" and a["phase"] == "warmup" for a in attempts),
         "artifact_issues": issues, "aggregates": groups, "missing_or_infeasible": failures,
         "interrupted_runs": interrupted,
-        "method": {"replication_unit": "round; five query measurements averaged within each cell",
+        "method": {"replication_unit": f"round; {repeat_label} query measurements averaged within each cell",
             "workload_latency": "sum of per-query mean execution time; excludes planning, builds and preconditioning",
             "speedup": "geometric mean of baseline/current ratios paired on round and budget",
             "buffers": "sum of per-query mean root shared counters; child counters are inclusive and not added",
             "io_limit": "warm-cache shared reads are not direct physical disk I/O measurements",
             "storage": "actual pg_relation_size main fork; infeasible partial builds are not full configuration sizes",
-            "uncertainty": "One round: no between-round variance estimate; five measurements are within-cell repeats."
+            "uncertainty": f"One round: no between-round variance estimate; {repeat_label} measurements are within-cell repeats."
                 if plan["rounds"] == 1 else "Sample standard deviation and min-max across available rounds, not independent query replicates."},
         "input_sha256": inputs}
-    dump(args.output_dir / "analysis.json", report)
+    report_name = filenames.get("analysis.json", "analysis.json")
+    dump(args.output_dir / report_name, report)
     if issues:
-        raise ValueError("Artifact validation issues; see analysis.json; plots withheld")
-    plot(args.output_dir, groups, cells, queries, measurement=plan["measurement"])
+        raise ValueError(f"Artifact validation issues; see {report_name}; plots withheld")
+    plot(args.output_dir, groups, cells, queries, measurement=plan["measurement"], filenames=filenames)
     print(json.dumps({k: report[k] for k in ("run_status", "expected_cells", "successful_cells", "infeasible_cells", "successful_measurements", "successful_warmups", "artifact_issues")}))
 
 

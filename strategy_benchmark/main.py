@@ -33,6 +33,8 @@ def main(argv=None):
     plan_command.add_argument("--rounds", type=int, default=1, help="positive round count; default 1 (12 cells)")
     plan_command.add_argument("--statement-timeout-ms", type=int, default=120000)
     plan_command.add_argument("--run-id", default=None)
+    plan_command.add_argument("--descriptive-filenames", action="store_true",
+                              help="include round, budget and strategy in output filenames")
     inspect_command = commands.add_parser("dry-run", help="validate a reviewed plan without DDL or measurements")
     inspect_command.add_argument("--plan", type=Path, required=True)
     inspect_command.add_argument("--output", type=Path, required=True)
@@ -61,6 +63,8 @@ def main(argv=None):
                 statement_timeout_ms=args.statement_timeout_ms)
             verify_environment(plan, environment)
             plan["input_hashes"] = {str(args.source_3b): file_hash(args.source_3b), str(args.acceptance): file_hash(args.acceptance)}
+            if args.descriptive_filenames:
+                plan["artifact_naming"] = "descriptive-v1"
             from .plan import seal
             plan["plan_sha256"] = seal(plan)
             args.output_dir.mkdir(parents=True, exist_ok=False)

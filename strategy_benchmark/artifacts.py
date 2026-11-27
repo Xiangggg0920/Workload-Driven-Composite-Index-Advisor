@@ -4,11 +4,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 
 REPLACE_ATTEMPTS = 8
 WINDOWS_LOCK_ERRORS = {5, 32, 33}  # access denied / sharing / lock violation
+
+
+def cell_filename(plan, cell, *, runner=False):
+    suffix = ".runner.json" if runner else ".json"
+    cell_id = cell["id"]
+    if plan.get("artifact_naming") == "descriptive-v1":
+        strategy = cell["strategy"]
+        if (strategy not in {"baseline", "single", "suboptimal", "advisor"}
+                or not re.fullmatch(r"r[0-9]+b[0-9]+s[1-4]", cell_id)):
+            raise ValueError("Invalid cell filename components")
+        return f"round-{cell['round']:02d}_{cell['budget_mib']:04d}MiB_{strategy}_{cell_id}{suffix}"
+    return cell_id + suffix
 
 
 def retry_file_operation(operation):

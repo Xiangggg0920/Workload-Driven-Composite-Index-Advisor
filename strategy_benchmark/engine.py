@@ -8,7 +8,7 @@ from benchmark.runner import BenchmarkConfig, new_report, run_benchmark, timesta
 from benchmark.sql import split_workload
 from .database import Database, SafetyError, OverBudget, owned, verify_environment
 from .plan import MIB, asset_hashes, validate_plan
-from .artifacts import save_json_new as save_new, replace_json
+from .artifacts import cell_filename, save_json_new as save_new, replace_json
 
 
 class Journal:
@@ -174,7 +174,7 @@ def execute(plan, source, directory, approval, *, database_factory=Database, run
                     performance_measured=False, note="Entire build rolled back; no trimming or backfill")
                 journal.data["cells"].append(cell_result)
                 journal.flush()
-                save_new(directory / (cell["id"] + ".json"), cell_result)
+                save_new(directory / cell_filename(plan, cell), cell_result)
                 verify_environment(plan, db.capture())
                 report("budget_exceeded")
                 continue
@@ -212,10 +212,10 @@ def execute(plan, source, directory, approval, *, database_factory=Database, run
                                  BenchmarkConfig(**plan["measurement"]))
                 except BaseException as exc:
                     raw.update(status="runner_interrupted", error=type(exc).__name__ + ": " + str(exc))
-                    save_new(directory / (cell["id"] + ".runner.json"), raw)
+                    save_new(directory / cell_filename(plan, cell, runner=True), raw)
                     raise
                 # Save the Runner result even if annotation or validation subsequently fails.
-                save_new(directory / (cell["id"] + ".runner.json"), raw)
+                save_new(directory / cell_filename(plan, cell, runner=True), raw)
                 raw = annotate(raw, cell, actual, plan["supported_queries"])
                 raw["data_signature"] = signature
                 raw["query_order"] = cell["query_order"]
@@ -238,7 +238,7 @@ def execute(plan, source, directory, approval, *, database_factory=Database, run
                     and raw["column_statistics_sha256"] == plan["environment"]["column_statistics_sha256"])
                 if not raw["valid_for_comparison"]:
                     raw["status"] = "invalid_for_comparison"
-                save_new(directory / (cell["id"] + ".json"), raw)
+                save_new(directory / cell_filename(plan, cell), raw)
                 if not raw["valid_for_comparison"]:
                     raise SafetyError("Measurement incomplete, inventory changed, or actual budget exceeded")
                 cell_result.update(status="ok", actual_added_bytes=raw["actual_added_index_bytes_after"],
