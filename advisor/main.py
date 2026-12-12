@@ -116,6 +116,8 @@ def run(args) -> int:
         ],
         "warnings": warnings,
     }
+    if selection.join_adjusted_benefit is not None:
+        result["join_adjusted_workload_benefit_score"] = round(selection.join_adjusted_benefit, 4)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

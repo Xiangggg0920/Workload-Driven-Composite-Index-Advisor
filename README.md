@@ -4,18 +4,22 @@
 
 這個專題從 SQL 工作負載與 PostgreSQL 統計資料產生複合索引建議，再實際測量不同索引配置的查詢時間、Buffers 和儲存空間。
 
+**先看 [實驗結果總表](report/experiment_results.md)**。這份文件整理了三種預算的原始實驗、100 MiB 的後續對照，以及新版 Advisor 的同輪結果。
+
 | 階段 | 完成內容 |
 | --- | --- |
 | Week 1 | 建立 TPC-H 資料生成、Schema 與 PostgreSQL 匯入流程 |
 | Week 2 | 實作 SQL 解析、候選索引、成本估算與預算選擇 |
 | Week 3 | 比較 Baseline、Single-column、Suboptimal、Advisor，完成四輪測量與圖表 |
 
-正式實驗使用 TPC-H SF1 的 orders／lineitem 和[二十條 SQL](workload/benchmark20.sql)。GitHub 的 `week2-week3` 分支已附上 **4 策略 × 3 預算 × 4 輪**的成果，48 組皆完成，包含 1,920 次暖機與 4,800 次正式測量。
+原正式實驗使用 TPC-H SF1 的 orders／lineitem 和[二十條 SQL](workload/benchmark20.sql)，共完成 **4 策略 × 3 預算 × 4 輪**、48 組，包含 1,920 次暖機與 4,800 次正式測量。
 
-組員 Clone 後可以直接看 CSV 和圖表來分析、寫報告，**不用先重跑原環境約 2.5 小時的 Benchmark**：
+原正式批次從第一組開始預熱到最後一組查詢結束約 **1 小時 22 分鐘**。這段時間不包含第一次預熱前和最後一次查詢後的作業。
 
 - [分析與圖表](benchmark/results/3c-four-rounds-2beee5cb9384/analysis/)：先看 `aggregates.csv`、`analysis.json` 與 PNG／PDF；逐查詢資料在 `queries.csv`，每次測量在 `attempts.csv`。
 - [原始測量與計畫](benchmark/results/3c-four-rounds-2beee5cb9384/run/)：保留時間、Buffers、完整 Query Plan、索引配置與容量。
+
+新版 Advisor 加入 JOIN 重評後，在 **100 MiB** 的同批四輪都比舊版快，平均省 **302 ms（6.4%）**。500 和 1024 MiB 的索引清單與順序經離線確認一致。[新版實測](report/experiment_results.md#6-新版-advisor-100-mib-實測)
 
 想自行重現時，再照第 2～5 節執行；只想用既有資料重畫圖，可直接看第 6 節。
 
@@ -32,6 +36,15 @@
 | `tests/` | 自動化測試與回歸測試 |
 | `report/` | Proposal、研究設計與階段成果紀錄 |
 
+### 報告怎麼讀
+
+| 想看什麼 | 文件 |
+| --- | --- |
+| 所有批次、主要指標與離線試算 | [實驗結果總表](report/experiment_results.md) |
+| 100 MiB 為何落後，以及新版改善哪些 Query | [100 MiB 專題分析](report/week3_3c_100mib_comparison.md) |
+| 量測順序、容量限制、索引清理與復原 | [Week 3C 實驗方法](report/week3_3c_design.md) |
+| SF1 資料驗收、原始候選與容量規劃 | [Week 3A／3B 歷史報告](report/week3_3ab_results.md) |
+
 ## 2. 環境與安裝
 
 只看第 1 節的既有成果時，開啟 CSV 或圖表即可。要自行重測，準備 Windows PowerShell 5.1／7、Python 3.11 x64（含 `py` 啟動器）及本機 PostgreSQL 17。資料庫帳號要能建庫並讀取伺服器資訊，範例使用 `postgres`。
@@ -40,9 +53,11 @@ SF1 建置使用 UTF8／libc locale、未開啟 WAL archiving 或 replication sl
 
 ~~~powershell
 $repoUrl = Read-Host '貼上本專案的 GitHub Clone URL'
-git clone --branch week2-week3 $repoUrl Workload-Driven-Composite-Index-Advisor
+git clone $repoUrl Workload-Driven-Composite-Index-Advisor
 Set-Location .\Workload-Driven-Composite-Index-Advisor
 ~~~
+
+Clone 預設取得遠端預設分支的已發布版本。若要取得新版 JOIN 重評與最新報告，請確認所用分支或提交已包含這些更新。本機尚未發布的變更需在目前的工作區執行。
 
 ## 3. 資料準備
 
@@ -70,6 +85,28 @@ Set-Location .\Workload-Driven-Composite-Index-Advisor
 .\.venv\Scripts\python.exe -B -m advisor --workload workload/benchmark20.sql --dsn 'dbname=advisor_benchmark' --budget-mb 100
 ~~~
 
+### 候選生成與評分
+
+1. **產生候選。** 解析 SQL 的 `WHERE` 和等值 `JOIN`，依資料表組成預設 2–3 欄的 B-tree 索引。等值與 JOIN 欄位依不同值數量由多到少排列，最後最多接一個範圍欄位。
+2. **估計命中比例。** 從索引左端匹配欄位，遇到第一個沒有對應條件的欄位就停止。等值條件使用不同值數量與 NULL 比例估算；等值 JOIN 的單欄命中比例至少為 2%；第一個範圍條件固定乘 25%，之後停止匹配。
+3. **計算分數。** 依筆數與欄位寬度估計索引大小，然後用下式估算每個索引對每條 Query、每張表的效益。正式負載每條 Query 權重為 1。
+
+~~~text
+分數 = 權重 × max(0, 資料表頁數 × (1 − 命中比例)
+                      − max(1, 估計索引頁數 × 命中比例 + 2))
+~~~
+
+同一條 Query 的同一張表只採用配置中最高的效益，避免重複計分。總分是估計掃描工作的代理值；Query 延遲和實際索引容量由 Benchmark 量測。[成本模型](advisor/cost_model.py)
+
+### 預算內的索引選擇
+
+| 可行候選數 | 搜尋方法 |
+| --- | --- |
+| **16 個以下（含 16）** | 精確搜尋所有符合預算的子集合。保留原始分數距最高分 **1% 以內**的組合，再把每條 Query 中只匹配 JOIN 前綴的效益乘以 **0.75**。重新對每張表取最高效益並選出重評後分數最高的組合。 |
+| **超過 16 個** | 貪婪法每次選擇放得進剩餘空間、每位元組新增效益最高的索引，並在選入後重算其餘候選的邊際效益。 |
+
+門檻取決於放得進預算且估分為正的搜尋候選數。這批 100 MiB 有 12 個可行候選，500、1024 MiB 各有 19 個。輸出保留選定組合的原始估分，執行 JOIN 重評時另列調整後的分數。[索引選擇器](advisor/optimizer.py)
+
 ## 5. 執行 Benchmark
 
 Week 3 依 **3A → 3B → 3C** 執行：
@@ -86,7 +123,9 @@ Week 3 依 **3A → 3B → 3C** 執行：
 .\run_experiment.ps1 -PlanOnly
 ~~~
 
-預設四輪、每條 SQL 暖機 2 次、測量 5 次，共 48 組。可以用 `-NoLiveProgress` 關閉同視窗進度。若要沿用第 3 節以外的驗收檔，執行實驗時也加上 `-Acceptance <檔案>`；已有同一份資料統計的預算報告時，可加 `-Budgets <檔案>` 跳過重算。資料或統計改變後，改用相符的驗收檔或重新規劃。
+預設四輪、每條 SQL 暖機 2 次、測量 5 次，共 48 組。可以用 `-NoLiveProgress` 關閉同視窗進度。若要沿用第 3 節以外的驗收檔，執行實驗時加上 `-Acceptance <檔案>`。
+
+`-Budgets <檔案>` 適用於工作負載與資料統計一致，而且目前 Advisor 仍能重算出相同索引清單、估計容量和分數的 3B 報告。JOIN 重評已改變 100 MiB 的配置，因此首次用新版重現實驗時，省略 `-Budgets`，讓腳本產生新版 3B 報告。資料或統計改變後，改用相符的驗收檔或重新規劃。
 
 腳本會印出 plan 的 SHA-256 與索引預覽位置。看完 plan 和 dry-run，再輸入 `RUN` 核准，程式會以該 SHA 驗證計畫。正式測量會在 `advisor_benchmark` 建立及清理實驗索引，請選沒有其他查詢的時段。超出實際容量預算的配置會回滾並記錄。
 

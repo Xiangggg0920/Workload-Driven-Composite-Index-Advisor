@@ -14,6 +14,7 @@ class ScoredCandidate:
     estimated_bytes: int
     # Per statement: estimated logical scan-work reduction (page-scaled proxy)
     savings_by_query: tuple[float, ...]
+    join_only_dimensions: tuple[int, ...] = ()
 
     @property
     def independent_benefit(self) -> float:
@@ -36,7 +37,7 @@ def _eq_selectivity(table: TableStats, col: str) -> float:
 
 
 def _prefix_selectivity(index: IndexCandidate, query: WorkloadQuery,
-                         table: TableStats) -> tuple[float, int]:
+                         table: TableStats) -> tuple[float, int, bool]:
     types: dict[str, str] = {}
     for p in query.predicates:
         if p.table != index.table or p.schema != index.schema:
@@ -46,11 +47,13 @@ def _prefix_selectivity(index: IndexCandidate, query: WorkloadQuery,
             types[p.column] = p.kind
     selectivity = 1.0
     used = 0
+    join_only = True
     for col in index.columns:
         kind = types.get(col)
         if kind is None:
             break
         used += 1
+        join_only = join_only and kind == "join"
         if kind == "equality":
             selectivity *= _eq_selectivity(table, col)
         elif kind == "join":
@@ -60,7 +63,7 @@ def _prefix_selectivity(index: IndexCandidate, query: WorkloadQuery,
         else:
             selectivity *= 0.25  # unknown range endpoints: conservative assumption
             break  # B-tree range generally limits further prefix pruning
-    return max(selectivity, 1.0 / max(1.0, table.rows)), used
+    return max(selectivity, 1.0 / max(1.0, table.rows)), used, used > 0 and join_only
 
 
 def score_candidate(index: IndexCandidate, queries: tuple[WorkloadQuery, ...],
@@ -70,6 +73,7 @@ def score_candidate(index: IndexCandidate, queries: tuple[WorkloadQuery, ...],
     # A simple page proxy, conservative enough to penalize low-selectivity scans.
     index_pages = max(1.0, size / 8192.0)
     benefits = []
+    join_only_dimensions = []
     table_names = sorted(tables)
     for query in queries:
         # Keep one coverage dimension per (query, table). Indexes on separate
@@ -79,7 +83,7 @@ def score_candidate(index: IndexCandidate, queries: tuple[WorkloadQuery, ...],
             if other_table != index.table:
                 benefits.append(0.0)
                 continue
-            selectivity, used = _prefix_selectivity(index, query, table)
+            selectivity, used, join_only = _prefix_selectivity(index, query, table)
             if used == 0:
                 benefits.append(0.0)
                 continue
@@ -90,8 +94,11 @@ def score_candidate(index: IndexCandidate, queries: tuple[WorkloadQuery, ...],
             heap_pages = table.heap_pages
             index_work = max(1.0, index_pages * selectivity + 2.0)
             proxy_saving = max(0.0, heap_pages * (1.0 - selectivity) - index_work)
-            benefits.append(query.weight * proxy_saving)
-    return ScoredCandidate(index, size, tuple(benefits))
+            benefit = query.weight * proxy_saving
+            if join_only and benefit > 0:
+                join_only_dimensions.append(len(benefits))
+            benefits.append(benefit)
+    return ScoredCandidate(index, size, tuple(benefits), tuple(join_only_dimensions))
 
 
 def score_candidates(candidates: list[IndexCandidate], queries: tuple[WorkloadQuery, ...],

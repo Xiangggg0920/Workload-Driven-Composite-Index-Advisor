@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from .cost_model import ScoredCandidate
 
+EXACT_SCORE_TOLERANCE = 0.01
+JOIN_ONLY_BENEFIT_FACTOR = 0.75
+
 
 @dataclass(frozen=True)
 class Selection:
@@ -10,6 +13,7 @@ class Selection:
     budget_bytes: int
     estimated_benefit: float
     exact: bool
+    join_adjusted_benefit: float | None = None
 
     @property
     def used_bytes(self) -> int:
@@ -22,11 +26,11 @@ def _gain(item: ScoredCandidate, coverage: tuple[float, ...]) -> float:
 
 def select_indexes(items: list[ScoredCandidate], budget_bytes: int,
                    exact_limit: int = 16) -> Selection:
-    """Maximize weighted sum of best-index-per-query benefit within byte budget.
+    """Select indexes by estimated workload benefit within the byte budget.
 
-    Exact exhaustive subset search for <=16 candidates (knapsack-like with
-    nonadditive values), otherwise deterministic marginal-benefit greedy. This
-    *avoids* double-counting indexes serving the same queries.
+    Exhaustive search re-ranks near-optimal subsets after discounting join-only
+    benefits. Larger candidate sets use the original marginal-benefit greedy
+    search. Both take at most one index's benefit per query and table.
     """
     if budget_bytes < 0:
         raise ValueError("budget_bytes must not be negative")
@@ -40,22 +44,38 @@ def select_indexes(items: list[ScoredCandidate], budget_bytes: int,
     zero = tuple(0.0 for _ in range(nqueries))
 
     if len(feasible) <= exact_limit:
-        best_score = -1.0
-        best: tuple[ScoredCandidate, ...] = ()
-        def dfs(pos: int, selected: tuple[ScoredCandidate, ...], used: int, covered: tuple[float, ...]):
-            nonlocal best, best_score
+        def subsets(pos, selected, used, covered):
             if pos == len(feasible):
-                value = sum(covered)
-                if value > best_score + 1e-9 or (abs(value - best_score) <= 1e-9 and used < sum(x.estimated_bytes for x in best)):
-                    best_score, best = value, selected
+                yield sum(covered), used, selected
                 return
             item = feasible[pos]
-            dfs(pos + 1, selected, used, covered)
+            yield from subsets(pos + 1, selected, used, covered)
             if used + item.estimated_bytes <= budget_bytes:
                 next_covered = tuple(max(a, b) for a, b in zip(covered, item.savings_by_query))
-                dfs(pos + 1, selected + (item,), used + item.estimated_bytes, next_covered)
-        dfs(0, (), 0, zero)
-        return Selection(best, budget_bytes, max(0.0, best_score), True)
+                yield from subsets(pos + 1, selected + (item,), used + item.estimated_bytes, next_covered)
+
+        best_score, _, best = max(subsets(0, (), 0, zero), key=lambda x: (x[0], -x[1]))
+        if not any(item.join_only_dimensions for item in feasible):
+            return Selection(best, budget_bytes, best_score, True)
+
+        adjusted = {}
+        for item in feasible:
+            savings = list(item.savings_by_query)
+            for dimension in item.join_only_dimensions:
+                savings[dimension] *= JOIN_ONLY_BENEFIT_FACTOR
+            adjusted[item] = tuple(savings)
+
+        def adjusted_score(selected):
+            return sum(map(max, zip(*(adjusted[item] for item in selected))))
+
+        minimum_score = best_score * (1 - EXACT_SCORE_TOLERANCE)
+        contenders = (
+            (adjusted_score(selected), score, -used, selected)
+            for score, used, selected in subsets(0, (), 0, zero)
+            if score >= minimum_score
+        )
+        reranked_score, original_score, _, best = max(contenders, key=lambda x: x[:3])
+        return Selection(best, budget_bytes, original_score, True, reranked_score)
 
     # For larger candidate sets, use a bounded, reproducible heuristic.
     chosen: list[ScoredCandidate] = []

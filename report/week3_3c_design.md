@@ -1,23 +1,14 @@
-# Week 3C：Index Strategy Benchmark 開發與審查方案
+# Week 3C 索引策略實驗方法
 
-本輪只開發、測試、唯讀 plan／dry-run；**未執行 CREATE INDEX、DROP INDEX、COMMENT
-ON INDEX 或正式效能測量**。既有 advisor_smoke、.env、正式 SQL、Advisor、Runner
-均不修改；3A／3B 不重做，Q17～Q20 保持 Advisor 未支援。
+本文記錄對照策略、容量驗收、暖機與量測順序，以及索引清理與復原。[實驗結果總表](experiment_results.md) · [100 MiB 詳細分析](week3_3c_100mib_comparison.md) · [SF1 資料驗收](week3_3ab_results.md)
 
-## 本次審查的固定產物
+## 重現入口
 
-- [完整計畫 JSON](../benchmark/results/3c-review-v2/plan.json)：固定統計、策略配置、
-  來源查詢、排序決策、環境、所有索引名稱、48-cell 排程與程式檔 hash。
-- [完整 DDL 預覽](../benchmark/results/3c-review-v2/planned-ddl.sql)：每個 cell 的 CREATE、
-  ownership COMMENT 與受限 DROP 預覽。**不可把此檔當整批 SQL 手動執行**；它是審查清單，
-  正式控制器會分 cell 建立、量測、清理並逐次驗證。
-- [真實唯讀 dry-run](../benchmark/results/3c-review-v2/dry-run.json)。
+以專案根目錄的 `setup.ps1` 準備 SF1 資料，再從 `run_experiment.ps1` 產生並核對計畫。若程式、資料或統計改變，使用新計畫與對應的 SHA-256 執行。正式控制器負責逐組建立、量測、清理並驗證索引。[現行執行流程](../README.md#5-執行-benchmark) · [中斷後清理](../README.md#中斷後清理)
 
-本版 run id：`e4b8de6111b3`。
-Plan SHA-256：`a8024363ffca87990ef8536653a2641a9264cc7a49ea1ae0990b28bc3310a8cd`。
-其他 initial／final 草稿目錄是開發中間產物，本次只審查 **3c-review-v2**。
+原正式批次的計畫保存了凍結統計、完整索引配置與排程。DDL 預覽供審查使用。[原正式計畫](../benchmark/results/3c-four-rounds-2beee5cb9384/run/plan.json) · [DDL 預覽](../benchmark/results/3c-four-rounds-2beee5cb9384/review/planned-ddl.sql) · [唯讀 dry-run](../benchmark/results/3c-four-rounds-2beee5cb9384/dry-run.json)
 
-## 四種策略的生成規則
+## 原正式批次四種策略的生成規則
 
 Baseline：不新增任何索引。現在 tpch 索引清單為空；若正式執行前有外來索引或
 環境改變就拒絕執行，不擅自清掉它。Baseline 在三種預算、每一輪都重新測量，作
@@ -37,7 +28,7 @@ Suboptimal Composite：採每條查詢每表 WHERE 出現順序，再接 ON 欄�
 透明的選取依據，不代表 Planner 一定使用，也不是實際效益。沒有用事後 latency
 挑控制組，沒有用 Advisor 的 benefit score 為對照挑選更差索引。
 
-Advisor：原封使用 3B 最終保存的 19 候選／統計／選擇，並以現有實作重算核對。
+Advisor：原正式批次沿用 3B 最終保存的 19 個候選、統計與選擇，並以當時的原版 Advisor 重算核對。
 max_columns=3、max_candidates=40、權重皆 1；100 MiB 保留 exact（12 個可行候選），
 500／1024 MiB 保留 marginal-greedy（19 個可行候選），不改演算法與語法範圍。
 對照使用全 20 條的欄位，Advisor 只有 16 條可解析，這項差異公開報告而不隱藏。
@@ -78,9 +69,7 @@ max_columns=3、max_candidates=40、權重皆 1；100 MiB 保留 exact（12 個�
 5. summary 明列不可行 cell；有不可行組時標為 complete_with_infeasible_configurations，
    all_configurations_budget_feasible=false，speedup=null，不宣稱所有組通過。
 
-估計值與 PostgreSQL B-tree 實際布局／重複 key 壓縮可能有差距。1024 MiB 的 Single
-與 Advisor 估計都很接近上限，實際可行性尚未知。本規則公平套用所有策略，但也表示
-比較的是「凍結估計配置＋實際 cap 驗收」，不是每個 cap 下依實測大小重新最佳化。
+估計值與 PostgreSQL B-tree 的實際布局和重複鍵壓縮可能有差距。原正式批次的 1024 MiB 單欄組和 Advisor 雖然估計都接近上限，仍通過容量驗收，實測分別為 646.50 MiB 和 841.89 MiB。所有策略皆使用事先凍結的配置，再以實測容量驗收。[原正式實測容量](experiment_results.md#2-原正式四輪比較)
 
 ## 測量、快取與順序
 
@@ -150,44 +139,8 @@ server／role；不能改到 advisor_smoke。正式執行先取得同資料庫 a
 因此需獨占時段與 timeout。[CREATE INDEX](https://www.postgresql.org/docs/17/sql-createindex.html)、
 [DROP INDEX](https://www.postgresql.org/docs/17/sql-dropindex.html)。
 
-## Dry-run、測試與限制
+## Dry-run 與驗證範圍
 
-真實 dry-run 成功：48 cells、200 個預計 CREATE；前後索引皆空、ddl_executed=false、
-workload_executed=false、actual_index_sizes_measured=false。dry-run 連線本身使用唯讀交易，
-寫入 API 有獨立拒絕開關，也不取得執行鎖或做全表 prewarm。
+Dry-run 以唯讀交易核對計畫、資料庫環境及索引清單。原正式計畫預覽包含 48 組與 200 次索引建立；預覽階段未執行 DDL、預熱或查詢量測。
 
-新增 23 項自動測試通過；全套 135 項中 **125 通過、10 項 opt-in 資料庫 benchmark 略過**。
-涵蓋平衡排程、全 20／16 子集合、策略來源、無重複排列／前綴、plan tamper、
-超額回滾、外來索引拒刪、OID／definition 替換、journal crash window、Runner 中斷、
-清理失敗及 recover 預覽／復原。所有建／刪索引測試使用 mock／in-memory fake DB；
-**這不等於已通過 PostgreSQL 真正 DDL 或正式效能驗證**。
-
-新增原始碼：strategy_benchmark/ 的 plan、database、engine、main 與 package entries；
-tests/test_strategy_benchmark.py；本報告及 ignored 的審查產物。既有模組未重寫。
-actual-size 超標可能讓正式比較有缺組；若需要「各策略都能在實測 cap 下挑滿」，
-那是另一個必須先審查的校準／重選實驗，本版不偷偷加入。
-
-## CLI：本輪只執行前兩種
-
-```powershell
-# 重新產生審查資料時必須使用新的 output-dir；本版已產生。
-.\.venv\Scripts\python.exe -B -m strategy_benchmark plan --source-3b benchmark/results/sf1-3b-budgets-final.json --acceptance benchmark/results/sf1-3a-integrity.json --output-dir benchmark/results/3c-review-v3 --warmup 2 --repeats 5 --rounds 4 --seed 20261120
-
-# 唯讀 dry-run；新 output 路徑避免覆蓋。
-.\.venv\Scripts\python.exe -B -m strategy_benchmark dry-run --plan benchmark/results/3c-review-v2/plan.json --output benchmark/results/3c-review-v2/dry-run-rerun.json
-```
-
-以下**未執行，須使用者確認正式實驗方案後才可執行**；執行目錄也必須尚不存在：
-
-```powershell
-.\.venv\Scripts\python.exe -B -m strategy_benchmark run --plan benchmark/results/3c-review-v2/plan.json --run-dir benchmark/results/strategy-run-e4b8de6111b3 --approve-plan-sha256 a8024363ffca87990ef8536653a2641a9264cc7a49ea1ae0990b28bc3310a8cd
-
-# 若失敗，先預覽；不會刪索引。
-.\.venv\Scripts\python.exe -B -m strategy_benchmark recover --run-dir benchmark/results/strategy-run-e4b8de6111b3
-
-# 確認該次復原後才可執行：只處理符合 journal 的自有索引。
-.\.venv\Scripts\python.exe -B -m strategy_benchmark recover --run-dir benchmark/results/strategy-run-e4b8de6111b3 --execute --approve-run-id e4b8de6111b3
-```
-
-正式開發／環境／統計若改變，必須重新產生 plan 與取得新 SHA 的確認，不能移除檢查
-硬跑舊計畫。本輪停止於開發＋dry-run，等待對配置、strict-infeasible、暖快取與排程的確認。
+自動測試涵蓋平衡排程、策略配置、預算超額回滾、索引所有權、執行中斷與清理復原。實際 DDL、容量和查詢時間由正式批次的執行紀錄驗證。[測試方式](../README.md#7-測試與限制) · [原正式批次摘要](../benchmark/results/3c-four-rounds-2beee5cb9384/run/summary.json)

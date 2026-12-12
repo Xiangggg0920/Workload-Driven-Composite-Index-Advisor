@@ -1,8 +1,6 @@
-# Week 3：3A＋3B SF1 執行與預算評估結果
+# Week 3A／3B：SF1 驗收與原始預算規劃
 
-完成範圍僅 3A、3B；**3C 尚未開始，沒有建立／刪除使用者索引**。
-3A 依已批准的 [既定計畫](../dataset/sf1_3a_plan.md) 與原 prepare_sf1.py 執行，
-3A 全部驗收成功後才開始 3B。原計畫文件保留批准前的歷史狀態，沒有覆蓋它。
+本文保留原正式實驗前的 SF1 驗收、候選索引與預算估算。當時只執行資料驗收與唯讀規劃。已完成的 3C 實測與新版 100 MiB 數據請見實驗總表。[SF1 原定計畫](../dataset/sf1_3a_plan.md) · [3C 實驗設計](week3_3c_design.md) · [實驗結果總表](experiment_results.md)
 
 ## 3A 實際結果
 
@@ -36,11 +34,7 @@ COPY FROM STDIN 與 ANALYZE。沒有改 .env、角色、服務設定、tablespac
   不是過去歷史版本的備份；本次程式寫入連線全都明確指定新庫。
 - .env、正式 20 條 SQL、Advisor、Runner、既有 dataset 工具及計畫的內容 hash 不變。
 
-來源：
-[生成／載入報告](../benchmark/results/sf1-3a-load.json)、
-[完整性驗收](../benchmark/results/sf1-3a-integrity.json)、
-[開始狀態](../benchmark/results/sf1-3ab-start-state.json)、
-[最終狀態](../benchmark/results/sf1-3ab-final-state.json)。
+原批次的生成／載入、完整性驗收及前後狀態存於當時的 `benchmark/results/sf1-3a-load.json`、`sf1-3a-integrity.json`、`sf1-3ab-start-state.json` 和 `sf1-3ab-final-state.json`。下列正式發布計畫保留原資料列數、凍結統計及預算配置。[原正式計畫](../benchmark/results/3c-four-rounds-2beee5cb9384/run/plan.json)
 
 ## 3B 方法與可重現性
 
@@ -57,9 +51,8 @@ score_candidates、_budget_shortlist、select_indexes；沒有重寫 Parser 或�
 初次分析與原 CLI 核對期間，PostgreSQL 的 autoanalyze 刷新了統計。例如 lineitem
 reltuples 由 6,000,886 變成 6,001,105；這兩者都是抽樣估計，**實際 count(*) 仍為
 6,001,215**。大小與分數微幅變化，三組所選索引沒有改變。
-保留初版與診斷報告，未覆蓋。以下以自動維護後的
-[sf1-3b-budgets-final.json](../benchmark/results/sf1-3b-budgets-final.json) 為準；
-該檔保存 catalog_sha256、完整統計、維護時間、19 個候選與 score vectors。
+以下以原批次自動維護後的 `benchmark/results/sf1-3b-budgets-final.json` 為準。
+該檔當時保存 catalog_sha256、完整統計、維護時間、19 個候選與 score vectors。
 三種預算也已和當時的原始 Advisor CLI 逐一核對相同 bytes／分數／欄序。
 沒有為穩定結果而關閉 autovacuum 或再次 ANALYZE。
 
@@ -91,6 +84,8 @@ reltuples 由 6,000,886 變成 6,001,105；這兩者都是抽樣估計，**實�
 | C19 | orders(o_orderstatus, o_orderdate) | 42.4921875 |
 
 ## 正式三種預算
+
+本節是原 Advisor 的配置。新版 100 MiB 的索引選擇及實測，另列於新版結果。[新版 Advisor 100 MiB 實測](experiment_results.md#6-新版-advisor-100-mib-實測)
 
 1 MiB=1,048,576 bytes；1024 MiB=1 GiB。分數是加權 logical-work 啟發式代理值，
 不是毫秒、buffer 讀取數或 speedup。
@@ -151,7 +146,7 @@ reltuples 由 6,000,886 變成 6,001,105；這兩者都是抽樣估計，**實�
 另外授權後建立索引、讀取各 index 的 pg_relation_size，並計算估計誤差。
 1024 組只留 294,912 bytes 餘額，不能假設實際建立後一定仍在預算內。
 
-## 3C 開發前仍須確認的規則（尚未執行）
+## 原始 3C 開發前的檢查事項
 
 1. 固定四種情境：無索引、單欄基準、預先宣告的非最佳複合索引、Advisor；
    索引完整清單、名稱、欄序與允許建／移除的範圍應先批准，只作用於 benchmark 新庫。

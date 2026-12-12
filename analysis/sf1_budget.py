@@ -1,4 +1,4 @@
-"""3B: read-only capacity simulation using the unchanged Advisor implementation.
+"""3B: read-only capacity simulation using the current Advisor implementation.
 
 Requires successful 3A acceptance. No SQL from the workload is executed, no
 EXPLAIN ANALYZE is run, and no indexes or PostgreSQL objects are created.
@@ -45,7 +45,7 @@ def selection_record(scored, budget_bytes, identifiers):
                              "marginal_score": _gain(item, coverage),
                              "fits_remaining_budget": item.estimated_bytes <= remaining}
                             for item in scored if item.index not in chosen and _gain(item, coverage) > 1e-9]
-    return {
+    result = {
         "budget_bytes": budget_bytes, "budget_mib": budget_bytes / MIB,
         "eligible_candidate_count": sum(s.estimated_bytes <= budget_bytes and s.independent_benefit > 0 for s in scored),
         "optimizer_candidate_count": len(shortlisted), "candidate_limit_applied": truncated,
@@ -62,6 +62,9 @@ def selection_record(scored, budget_bytes, identifiers):
             and not any(item["fits_remaining_budget"] for item in omitted_positive_gain),
         "actual_index_bytes": None,
     }
+    if selection.join_adjusted_benefit is not None:
+        result["join_adjusted_workload_score"] = selection.join_adjusted_benefit
+    return result
 
 
 def simulate(queries, tables, candidates, query_audit):
